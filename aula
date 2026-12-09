@@ -1,0 +1,327 @@
+#!/usr/bin/env bash
+# ─────────────────────────────────────────────────────────────────────────────
+#  aula — administra la demo de Moodle (Docker Compose + Cloudflare Quick Tunnel).
+#  Funciona igual en la PC (Arch Linux) y en un VPS Ubuntu 24.04.
+#  Uso: ./aula <comando>        Lista de comandos: ./aula ayuda
+# ─────────────────────────────────────────────────────────────────────────────
+set -Eeuo pipefail
+
+cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+
+ENV_FILE=.env
+COMPOSE=(docker compose)
+COMPOSE_TODO=(docker compose --profile publico)   # incluye el servicio del túnel
+
+if [ -t 1 ]; then
+    NEGRITA=$'\e[1m'; VERDE=$'\e[32m'; AMARILLO=$'\e[33m'; ROJO=$'\e[31m'; CIAN=$'\e[36m'; NORMAL=$'\e[0m'
+else
+    NEGRITA=''; VERDE=''; AMARILLO=''; ROJO=''; CIAN=''; NORMAL=''
+fi
+
+paso()  { printf '%s==>%s %s\n' "$CIAN" "$NORMAL" "$*"; }
+bien()  { printf '%s✔%s %s\n' "$VERDE" "$NORMAL" "$*"; }
+aviso() { printf '%s!%s %s\n' "$AMARILLO" "$NORMAL" "$*" >&2; }
+error() { printf '%s✘ %s%s\n' "$ROJO" "$*" "$NORMAL" >&2; exit 1; }
+
+# ── .env ─────────────────────────────────────────────────────────────────────
+
+env_leer() {   # env_leer VARIABLE [valor_por_defecto]
+    local valor
+    valor=$(grep -E "^$1=" "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2-) || true
+    valor=${valor%\"}
+    valor=${valor#\"}
+    printf '%s' "${valor:-${2:-}}"
+}
+
+env_escribir() {   # env_escribir VARIABLE valor
+    if grep -qE "^$1=" "$ENV_FILE"; then
+        sed -i "s|^$1=.*|$1=$2|" "$ENV_FILE"
+    else
+        printf '%s=%s\n' "$1" "$2" >> "$ENV_FILE"
+    fi
+}
+
+generar_clave() {   # alfanumérica + guion: válida para Moodle, PostgreSQL y .env
+    local azar
+    azar=$(set +o pipefail; LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16)
+    printf 'Au-%s-7' "$azar"
+}
+
+preparar_env() {
+    if [ ! -f "$ENV_FILE" ]; then
+        cp .env.example "$ENV_FILE"
+        chmod 600 "$ENV_FILE"
+        bien "Creado .env con contraseñas aleatorias (edítalo para cambiar nombre del sitio, colores, etc.)."
+    fi
+    if [ -z "$(env_leer DB_PASSWORD)" ]; then env_escribir DB_PASSWORD "$(generar_clave)"; fi
+    if [ -z "$(env_leer ADMIN_PASSWORD)" ]; then env_escribir ADMIN_PASSWORD "$(generar_clave)"; fi
+}
+
+url_local() { printf 'http://localhost:%s' "$(env_leer HTTP_PORT 8080)"; }
+
+# ── Docker ───────────────────────────────────────────────────────────────────
+
+verificar_docker() {
+    command -v docker >/dev/null 2>&1 || error "Docker no está instalado."
+    docker compose version >/dev/null 2>&1 || error "Falta Docker Compose (el comando 'docker compose')."
+    docker info >/dev/null 2>&1 \
+        || error "No puedo conectar con Docker. ¿Está iniciado el servicio? ¿Tu usuario está en el grupo 'docker'?"
+}
+
+contenedor() { "${COMPOSE_TODO[@]}" ps -a -q "$1" 2>/dev/null | head -n 1 || true; }
+
+estado() {   # healthy | starting | unhealthy | running | exited | restarting | ausente
+    local id
+    id=$(contenedor "$1")
+    if [ -z "$id" ]; then echo ausente; return; fi
+    docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id" 2>/dev/null \
+        || echo ausente
+}
+
+tunel_activo() { [ "$(estado tunnel)" = running ]; }
+
+construir_imagen() {
+    local ref
+    ref=$(env_leer MOODLE_REF v5.3.2)
+    if docker buildx version >/dev/null 2>&1; then
+        "${COMPOSE[@]}" build moodle
+    else
+        # Sin el plugin buildx (p. ej. Arch sin el paquete docker-buildx) se usa el constructor clásico.
+        docker build -t "aula-moodle:$ref" --build-arg "MOODLE_REF=$ref" docker/moodle
+    fi
+}
+
+# Espera a que el contenedor de Moodle esté "healthy" mostrando sus mensajes de progreso.
+esperar_moodle() {
+    local limite=${1:-1800} transcurrido=0 vistos=0 est id i
+    local -a lineas
+    id=$(contenedor moodle)
+    [ -n "$id" ] || error "El contenedor de Moodle no existe."
+    while :; do
+        mapfile -t lineas < <(docker logs "$id" 2>&1 | grep -a '^\[aula\]' || true)
+        for ((i = vistos; i < ${#lineas[@]}; i++)); do
+            printf '    %s\n' "${lineas[i]}"
+        done
+        vistos=${#lineas[@]}
+        est=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id" \
+            2>/dev/null || echo ausente)
+        case "$est" in
+            healthy) return 0 ;;
+            unhealthy|exited|dead|restarting|ausente)
+                docker logs --tail 40 "$id" 2>&1 | sed 's/^/    /' >&2
+                error "Moodle no arrancó (estado: $est). Revisa los registros con: ./aula logs moodle" ;;
+        esac
+        if [ "$transcurrido" -ge "$limite" ]; then
+            error "Moodle tarda demasiado en arrancar. Revisa los registros con: ./aula logs moodle"
+        fi
+        sleep 3
+        transcurrido=$((transcurrido + 3))
+    done
+}
+
+# Recrea moodle y cron (necesario cuando cambia la URL u otra variable de .env).
+recrear_moodle() {
+    "${COMPOSE[@]}" up -d moodle
+    esperar_moodle "${1:-1800}"
+    "${COMPOSE[@]}" up -d cron
+}
+
+mostrar_credenciales() {
+    local url
+    url=$(env_leer MOODLE_WWWROOT)
+    printf '\n  %sAula Virtual:%s  %s\n\n' "$NEGRITA" "$NORMAL" "$url"
+    printf '  %-16s %s  /  %s\n' "Administrador" "$(env_leer ADMIN_USER admin)" "$(env_leer ADMIN_PASSWORD)"
+    if [ "$(env_leer SEED_DEMO 1)" = "1" ]; then
+        printf '  %-16s contraseña %s%s%s para todas:\n' "Cuentas demo" "$NEGRITA" "$(env_leer DEMO_PASSWORD Demo-2026)" "$NORMAL"
+        printf '  %-16s estudiante · docente · docente2 · coordinador · estudiante2 … estudiante8\n' ""
+    fi
+    printf '\n'
+}
+
+# ── Comandos ─────────────────────────────────────────────────────────────────
+
+cmd_iniciar() {
+    verificar_docker
+    preparar_env
+    local url
+    url=$(env_leer MOODLE_WWWROOT)
+    if [[ "$url" == *.trycloudflare.com* ]] && ! tunel_activo; then
+        aviso "La URL pública anterior ($url) ya no existe; vuelvo a la URL local."
+        env_escribir MOODLE_WWWROOT "$(url_local)"
+    elif [[ "$url" == http://localhost:* && "$url" != "$(url_local)" ]]; then
+        env_escribir MOODLE_WWWROOT "$(url_local)"
+    fi
+    paso "Construyendo la imagen de Moodle (la primera vez tarda unos minutos)..."
+    construir_imagen
+    paso "Arrancando la base de datos y Moodle (la primera instalación tarda 3-6 minutos)..."
+    "${COMPOSE[@]}" up -d db
+    recrear_moodle
+    bien "Moodle está listo."
+    mostrar_credenciales
+    if [[ "$(env_leer MOODLE_WWWROOT)" != https://* ]]; then
+        printf '  Para que otras personas entren desde Internet: %s./aula publicar%s\n\n' "$NEGRITA" "$NORMAL"
+    fi
+}
+
+obtener_host_tunel() {
+    local host
+    host=$("${COMPOSE[@]}" exec -T moodle curl -fsS --max-time 3 http://tunnel:2000/quicktunnel 2>/dev/null \
+        | sed -nE 's/.*"hostname":"([^"]+)".*/\1/p') || true
+    if [ -z "$host" ]; then
+        host=$("${COMPOSE_TODO[@]}" logs tunnel 2>/dev/null \
+            | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | tail -n 1 | sed 's|^https://||') || true
+    fi
+    printf '%s' "$host"
+}
+
+cmd_publicar() {
+    verificar_docker
+    preparar_env
+    [ "$(estado moodle)" = healthy ] || error "Moodle no está en marcha. Ejecuta primero: ./aula iniciar"
+
+    paso "Abriendo un túnel de Cloudflare (Quick Tunnel)..."
+    "${COMPOSE_TODO[@]}" up -d --no-deps --force-recreate tunnel
+    local host="" i
+    for ((i = 0; i < 45; i++)); do
+        host=$(obtener_host_tunel)
+        if [ -n "$host" ] && grep -q 'Registered tunnel connection' < <("${COMPOSE_TODO[@]}" logs tunnel 2>/dev/null); then
+            break
+        fi
+        sleep 2
+    done
+    [ -n "$host" ] || error "Cloudflare no entregó una URL. Revisa tu conexión a Internet y: ./aula logs tunnel"
+    local url="https://$host"
+    bien "Túnel abierto: $url"
+
+    paso "Configurando Moodle con la nueva URL..."
+    env_escribir MOODLE_WWWROOT "$url"
+    recrear_moodle 600
+
+    paso "Comprobando que la URL pública responda..."
+    local codigo=""
+    for ((i = 0; i < 30; i++)); do
+        codigo=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$url/login/index.php" || true)
+        if [ "$codigo" = 200 ]; then break; fi
+        sleep 3
+    done
+    if [ "$codigo" = 200 ]; then
+        bien "La URL pública responde."
+    else
+        aviso "La URL aún no responde desde esta PC (código: ${codigo:-sin respuesta}). Suele tardar 1-2 minutos; ábrela en el navegador."
+    fi
+
+    mostrar_credenciales
+    cat <<EOF
+  ${NEGRITA}Importante${NORMAL}
+  • Comparte la URL de arriba: funciona mientras esta PC esté encendida y conectada.
+  • Evita que la PC se suspenda durante la demo.
+  • La URL cambia cada vez que ejecutas ./aula publicar.
+  • Para volver al modo local: ./aula local
+
+EOF
+}
+
+cmd_local() {
+    verificar_docker
+    preparar_env
+    if tunel_activo; then paso "Cerrando el túnel..."; fi
+    "${COMPOSE_TODO[@]}" rm -sf tunnel >/dev/null 2>&1 || true
+    env_escribir MOODLE_WWWROOT "$(url_local)"
+    paso "Volviendo a la URL local..."
+    recrear_moodle 600
+    bien "Moodle está en $(url_local)"
+}
+
+cmd_estado() {
+    verificar_docker
+    "${COMPOSE_TODO[@]}" ps -a
+    printf '\nURL configurada: %s\n' "$(env_leer MOODLE_WWWROOT)"
+    if tunel_activo; then
+        printf 'Túnel: %sactivo%s\n' "$VERDE" "$NORMAL"
+    else
+        printf 'Túnel: inactivo\n'
+    fi
+}
+
+cmd_logs() {
+    verificar_docker
+    "${COMPOSE_TODO[@]}" logs -f --tail 100 "$@"
+}
+
+ejecutar_en_moodle() {
+    [ "$(estado moodle)" = healthy ] || error "Moodle no está en marcha. Ejecuta primero: ./aula iniciar"
+    local -a tty=()
+    if [ ! -t 0 ] || [ ! -t 1 ]; then tty=(-T); fi
+    "${COMPOSE[@]}" exec "${tty[@]}" -u www-data moodle "$@"
+}
+
+cmd_sembrar() {
+    verificar_docker
+    ejecutar_en_moodle php /opt/aula/setup/demo.php "$@"
+}
+
+cmd_cli() {
+    verificar_docker
+    [ $# -ge 1 ] || error "Uso: ./aula cli <script.php> [opciones]   (ejemplo: ./aula cli admin/cli/purge_caches.php)"
+    local script=$1
+    shift
+    [[ "$script" == /* ]] || script="/var/www/moodle/$script"
+    ejecutar_en_moodle php "$script" "$@"
+}
+
+cmd_restablecer() {
+    verificar_docker
+    if [ "${1:-}" != "--si" ]; then
+        aviso "Esto BORRA la base de datos y todos los archivos de Moodle (cursos, usuarios, entregas...)."
+        local respuesta
+        read -r -p "Escribe SI para continuar: " respuesta
+        [ "$respuesta" = "SI" ] || error "Cancelado."
+    fi
+    paso "Eliminando contenedores y datos..."
+    "${COMPOSE_TODO[@]}" down -v --remove-orphans
+    if [ -f "$ENV_FILE" ]; then env_escribir MOODLE_WWWROOT "$(url_local)"; fi
+    cmd_iniciar
+}
+
+cmd_detener() {
+    verificar_docker
+    "${COMPOSE_TODO[@]}" down
+    if [ -f "$ENV_FILE" ] && [[ "$(env_leer MOODLE_WWWROOT)" == *.trycloudflare.com* ]]; then
+        env_escribir MOODLE_WWWROOT "$(url_local)"
+    fi
+    bien "Contenedores detenidos. Los datos se conservan; vuelve a arrancar con ./aula iniciar"
+}
+
+cmd_ayuda() {
+    cat <<EOF
+${NEGRITA}aula${NORMAL} — administra la demo de Moodle
+
+  ${NEGRITA}./aula iniciar${NORMAL}              Construye y arranca Moodle (la primera vez lo instala y carga la demo)
+  ${NEGRITA}./aula publicar${NORMAL}             Abre un túnel de Cloudflare y muestra la URL pública https://…
+  ${NEGRITA}./aula local${NORMAL}                Cierra el túnel y vuelve a http://localhost:8080
+  ${NEGRITA}./aula estado${NORMAL}               Muestra los contenedores, la URL actual y el túnel
+  ${NEGRITA}./aula credenciales${NORMAL}         Muestra la URL y las cuentas de acceso
+  ${NEGRITA}./aula logs${NORMAL} [servicio]      Sigue los registros (moodle, cron, db, tunnel)
+  ${NEGRITA}./aula sembrar${NORMAL} [--rehacer]  Carga la demo; con --rehacer la borra y la vuelve a crear
+  ${NEGRITA}./aula restablecer${NORMAL}          Borra TODO y reinstala Moodle desde cero
+  ${NEGRITA}./aula detener${NORMAL}              Apaga los contenedores (los datos se conservan)
+  ${NEGRITA}./aula cli${NORMAL} <script> [args]  Ejecuta un script de Moodle, p. ej.: ./aula cli admin/cli/purge_caches.php
+EOF
+}
+
+comando=${1:-ayuda}
+shift || true
+case "$comando" in
+    iniciar|start|up)            cmd_iniciar ;;
+    publicar|tunel|tunnel)       cmd_publicar ;;
+    local)                       cmd_local ;;
+    estado|status|ps)            cmd_estado ;;
+    credenciales|cuentas)        preparar_env; mostrar_credenciales ;;
+    logs|registros)              cmd_logs "$@" ;;
+    sembrar|demo)                cmd_sembrar "$@" ;;
+    restablecer|reset)           cmd_restablecer "$@" ;;
+    detener|stop|down)           cmd_detener ;;
+    cli)                         cmd_cli "$@" ;;
+    ayuda|help|-h|--help)        cmd_ayuda ;;
+    *)                           aviso "Comando desconocido: $comando"; cmd_ayuda; exit 1 ;;
+esac

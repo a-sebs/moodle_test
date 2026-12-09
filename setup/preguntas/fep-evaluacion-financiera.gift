@@ -1,0 +1,27 @@
+// Banco de preguntas: Evaluación financiera de proyectos (formato GIFT de Moodle).
+// Edita este archivo y ejecuta "./aula sembrar --rehacer" para regenerar la demo.
+
+::VAN positivo::Si el Valor Actual Neto (VAN) de un proyecto es positivo, el proyecto rinde más que la tasa de descuento exigida.{TRUE}
+
+::Definición de TIR::La Tasa Interna de Retorno (TIR) es la tasa de descuento que hace que el VAN sea igual a...{
+=cero
+~uno
+~la inversión inicial
+~la tasa de inflación
+}
+
+::Flujo de caja::¿Cuál de los siguientes elementos NO forma parte del flujo de caja de un proyecto?{
+~Los ingresos por ventas
+~Los costos de operación
+=El organigrama de la empresa
+~La inversión inicial
+}
+
+::Relación beneficio costo::Una relación beneficio/costo menor que 1 indica que el proyecto es conveniente.{FALSE}
+
+::Periodo de recuperación::El indicador que mide el tiempo necesario para recuperar la inversión inicial se llama periodo de...{
+=recuperación
+~depreciación
+~gracia
+~amortización
+}

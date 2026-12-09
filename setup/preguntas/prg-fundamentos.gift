@@ -1,0 +1,27 @@
+// Banco de preguntas: Fundamentos de programación (formato GIFT de Moodle).
+// Edita este archivo y ejecuta "./aula sembrar --rehacer" para regenerar la demo.
+
+::Algoritmo::Un algoritmo es una secuencia finita y ordenada de pasos para resolver un problema.{TRUE}
+
+::Estructura repetitiva::¿Qué estructura de control repite un bloque de instrucciones mientras se cumpla una condición?{
+=Mientras (while)
+~Si-Entonces (if)
+~Asignación
+~Comentario
+}
+
+::Tipo de dato::¿Qué tipo de dato es el adecuado para guardar el valor 3.14?{
+=Real (float)
+~Entero (int)
+~Lógico (booleano)
+~Carácter
+}
+
+::Operador lógico::El resultado de la expresión (VERDADERO Y FALSO) es VERDADERO.{FALSE}
+
+::Variable::¿Cuál de las siguientes afirmaciones sobre una variable es correcta?{
+=Su valor puede cambiar durante la ejecución del programa
+~Su valor nunca puede cambiar
+~Solo puede almacenar números enteros
+~No necesita un nombre
+}

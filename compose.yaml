@@ -1,0 +1,112 @@
+# Aula Virtual Moodle 5.3 LTS — demo local publicada con Cloudflare Quick Tunnel.
+# Funciona igual en la PC (Arch Linux) y en un VPS Ubuntu 24.04.
+# Uso normal: ./aula iniciar · ./aula publicar · ./aula local   (ver README.md)
+
+name: aula-moodle
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-moodle-build: &moodle-build
+  context: ./docker/moodle
+  args:
+    MOODLE_REF: ${MOODLE_REF:-v5.3.2}
+
+x-moodle-env: &moodle-env
+  MOODLE_WWWROOT: ${MOODLE_WWWROOT:-http://localhost:8080}
+  DB_HOST: db
+  DB_NAME: ${DB_NAME:-moodle}
+  DB_USER: ${DB_USER:-moodle}
+  DB_PASSWORD: ${DB_PASSWORD:?Falta DB_PASSWORD en .env (ejecuta ./aula iniciar)}
+  ADMIN_USER: ${ADMIN_USER:-admin}
+  ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Falta ADMIN_PASSWORD en .env (ejecuta ./aula iniciar)}
+  ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@example.com}
+  SITE_FULLNAME: ${SITE_FULLNAME:-Aula Virtual Demo}
+  SITE_SHORTNAME: ${SITE_SHORTNAME:-AulaDemo}
+  SITE_SUMMARY: ${SITE_SUMMARY:-}
+  BRAND_COLOR: "${BRAND_COLOR:-#0b5394}"
+  MOODLE_LANG: ${MOODLE_LANG:-es}
+  MOODLE_TIMEZONE: ${MOODLE_TIMEZONE:-America/Guayaquil}
+  MOODLE_COUNTRY: ${MOODLE_COUNTRY:-EC}
+  SEED_DEMO: ${SEED_DEMO:-1}
+  DEMO_PASSWORD: ${DEMO_PASSWORD:-Demo-2026}
+  DEMO_LOGIN_HINT: ${DEMO_LOGIN_HINT:-1}
+  APACHE_MAX_WORKERS: ${APACHE_MAX_WORKERS:-40}
+
+services:
+  # Base de datos. Moodle 5.3 exige PostgreSQL 17 o superior.
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-moodle}
+      POSTGRES_USER: ${DB_USER:-moodle}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Falta DB_PASSWORD en .env}
+      POSTGRES_INITDB_ARGS: --encoding=UTF8
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    logging: *logging
+
+  # Moodle: Ubuntu 24.04 + Apache + PHP 8.3. Solo escucha en 127.0.0.1 (no se expone a la red).
+  moodle:
+    build: *moodle-build
+    image: aula-moodle:${MOODLE_REF:-v5.3.2}
+    restart: unless-stopped
+    init: true
+    depends_on:
+      db:
+        condition: service_healthy
+    environment: *moodle-env
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-8080}:80"
+    volumes:
+      - moodledata:/var/www/moodledata
+      - ./setup:/opt/aula/setup:ro
+      - ./branding:/opt/aula/branding:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost/login/index.php"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 20m
+      start_interval: 5s
+    logging: *logging
+
+  # Tareas programadas de Moodle (notificaciones, limpieza, cálculo de notas...).
+  cron:
+    build: *moodle-build
+    image: aula-moodle:${MOODLE_REF:-v5.3.2}
+    command: ["cron"]
+    restart: unless-stopped
+    init: true
+    depends_on:
+      moodle:
+        condition: service_healthy
+    environment: *moodle-env
+    volumes:
+      - moodledata:/var/www/moodledata
+    logging: *logging
+
+  # Cloudflare Quick Tunnel: URL pública https://xxxx.trycloudflare.com sin abrir puertos.
+  # Se inicia con "./aula publicar" (perfil "publico").
+  tunnel:
+    image: cloudflare/cloudflared:2026.12.0
+    profiles: ["publico"]
+    restart: "no"
+    command: tunnel --no-autoupdate --metrics 0.0.0.0:2000 --url http://moodle:80
+    depends_on:
+      moodle:
+        condition: service_healthy
+    logging: *logging
+
+volumes:
+  pgdata:
+  moodledata:
